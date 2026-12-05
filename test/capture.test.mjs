@@ -1,10 +1,13 @@
 import "./isolate.mjs";
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { inspectRequest, requestKind, startCaptureProvider } from '../bench/capture-provider.mjs';
 import { verificationSummary } from '../bench/capture-report.mjs';
 import { backends, oneshots } from '../backends/index.mjs';
-import { captureOutcome } from '../lib/capture.mjs';
+import { captureOutcome, configure, seed } from '../lib/capture.mjs';
 test('capture distinguishes user, system and developer; duplicate markers remain visible',()=>{
  const r=inspectRequest({instructions:'SYS M',input:[{role:'developer',content:[{type:'input_text',text:'DEV M'}]},{role:'user',content:'USER M'}],tools:[{}]},'M');
  assert.equal(r.markerCount,2);assert.equal(r.userMarkerCount,1);assert.deepEqual(r.roles,['system','developer']);assert.equal(r.toolDefinitions,1);
@@ -49,4 +52,82 @@ test('loopback fixture serves all three protocols, streaming and nonstreaming; d
   }
   assert.equal(p.captures.length,6);assert.ok(p.captures.every(r=>!('headers' in r)));assert.equal((await fetch(p.url+'/unknown')).status,404);
  }finally{await p.close();}
+});
+
+test('hermes capture writes isolated SOUL and loopback provider config', () => {
+	const source = mkdtempSync(join(tmpdir(), 'ap-hermes-source-'));
+	const profile = mkdtempSync(join(tmpdir(), 'ap-hermes-profile-'));
+	const env = {
+		AGENT_PURGE_HOME: '/tmp/ap-hermes-agent-purge',
+		AGENT_PURGE_HERMES_SOURCE_ROOT: source,
+		HERMES_HOME: profile,
+		OPENAI_API_KEY: 'capture-fixture-key',
+	};
+	configure('hermes', env, 'http://127.0.0.1:1', '/tmp/ap-hermes-work');
+	seed(env, 'hermes', 'append', 'HERMES_CAPTURE_PERSONA');
+	assert.equal(readFileSync(join(env.HERMES_HOME, 'SOUL.md'), 'utf8'), 'HERMES_CAPTURE_PERSONA');
+	assert.equal(readFileSync(join(env.HERMES_HOME, 'config.yaml'), 'utf8'), [
+		'model:',
+		'  default: capture',
+		'  provider: custom',
+		'  base_url: http://127.0.0.1:1/v1',
+		'  api_mode: chat_completions',
+		'custom_providers:',
+		'  - name: capture',
+		'    base_url: http://127.0.0.1:1/v1',
+		'    key_env: OPENAI_API_KEY',
+		'approvals:',
+		'  mode: off',
+		'onboarding:',
+		'  run: false',
+		'stt:',
+		'  enabled: false',
+		'',
+	].join('\n'));
+	rmSync(source, { recursive: true, force: true });
+	rmSync(profile, { recursive: true, force: true });
+});
+
+test('hermes capture preserves plugin selection without leaking the host profile', () => {
+	const home = mkdtempSync(join(tmpdir(), 'ap-hermes-real-'));
+	const profile = join(home, '.hermes');
+	const sandbox = mkdtempSync(join(tmpdir(), 'ap-hermes-profile-'));
+	const hermesRoot = mkdtempSync(join(tmpdir(), 'ap-hermes-source-'));
+	const env = {
+		AGENT_PURGE_HOME: join(sandbox, 'agent-purge'),
+		AGENT_PURGE_HERMES_SOURCE_ROOT: hermesRoot,
+		HOME: home,
+		HERMES_HOME: profile,
+		OPENAI_API_KEY: 'capture-fixture-key',
+	};
+	mkdirSync(home, { recursive: true });
+	writeFileSync(join(hermesRoot, 'config.yaml'), [
+		'model:',
+		'  default: host-model',
+		'custom_providers: []',
+		'plugins:',
+		'  enabled:',
+		'    - real-plugin',
+		'',
+	].join('\n'));
+	mkdirSync(join(sandbox, 'host-profile'), { recursive: true });
+	writeFileSync(join(sandbox, 'host-profile', 'config.yaml'), [
+		'model:',
+		'  default: host-model',
+		'plugins:',
+		'  enabled:',
+		'    - advanced-delegation',
+		'',
+	].join('\n'));
+	try {
+		configure('hermes', env, 'http://127.0.0.1:1', '/tmp/ap-hermes-work');
+		const text = readFileSync(join(profile, 'config.yaml'), 'utf8');
+		assert.match(text, /real-plugin/);
+		assert.doesNotMatch(text, /advanced-delegation/);
+		assert.match(text, /default: capture/);
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+		rmSync(sandbox, { recursive: true, force: true });
+		rmSync(hermesRoot, { recursive: true, force: true });
+	}
 });

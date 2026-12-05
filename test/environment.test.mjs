@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readlinkSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isolatedEnv } from "../lib/environment.mjs";
@@ -30,6 +30,20 @@ test("isolatedEnv: HOME 仍被改到沙盒，不泄漏真实用户目录", (t) =
 	const env = isolatedEnv(root, { HOME: "/real/home", ELECTRON_RUN_AS_NODE: "1" });
 	assert.equal(env.HOME, join(root, "home"));
 	assert.equal(env.USERPROFILE, join(root, "home"));
+});
+
+test("isolatedEnv: Hermes dependency runtime resolves through the real account home", (t) => {
+	const root = sandbox(t);
+	const hermesRoot = join(root, "real-hermes");
+	mkdirSync(join(hermesRoot, "installs"), { recursive: true });
+	mkdirSync(join(hermesRoot, "tools"), { recursive: true });
+	mkdirSync(join(hermesRoot, "cache"), { recursive: true });
+
+	const env = isolatedEnv(root, { HERMES_HOME: hermesRoot });
+	assert.equal(env.HERMES_HOME, join(root, "HERMES_HOME"));
+	assert.equal(env.HERMES_RUNTIME_DIR, join(hermesRoot, "tools"));
+	assert.equal(readlinkSync(join(env.HERMES_HOME, "installs")), join(hermesRoot, "installs"));
+	assert.equal(readlinkSync(join(env.HERMES_HOME, "cache")), join(hermesRoot, "cache"));
 });
 
 test("defaultSources: AGENT_PURGE_APP_DIRS 能顶掉 macOS 的 /Applications", (t) => {
